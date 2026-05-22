@@ -10,21 +10,29 @@ env:
   BUILD_TYPE: Release
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Build & Test — two compilers
+  # ---------------------------------------------------------------------------
   build-and-test:
-    name: Build & Test (${{ matrix.compiler }})
-    runs-on: ubuntu-22.04
+    name: Build & Test (${{ matrix.compiler.name }})
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         compiler:
-          - {cc: gcc-12, cxx: g++-12, name: GCC-12}
-          - {cc: clang-17, cxx: clang++-17, name: Clang-17}
+          - {cc: gcc-13,    cxx: g++-13,      name: GCC-13}
+          - {cc: clang-18,  cxx: clang++-18,  name: Clang-18}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y liburing-dev clang-17 g++-12 cmake ninja-build
+          sudo apt-get install -y \
+            liburing-dev \
+            gcc-13 g++-13 \
+            clang-18 \
+            cmake ninja-build
 
       - name: Configure
         run: |
@@ -39,48 +47,58 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure --parallel $(nproc)
 
+  # ---------------------------------------------------------------------------
+  # 2. Fuzz — 30s with AddressSanitizer
+  # ---------------------------------------------------------------------------
   fuzz:
-    name: Fuzz (30s)
-    runs-on: ubuntu-22.04
+    name: Fuzz (30s, ASan)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-17 liburing-dev cmake ninja-build
+          sudo apt-get install -y clang-18 liburing-dev cmake ninja-build
 
       - name: Build fuzzer
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_C_COMPILER=clang-17 \
-            -DCMAKE_CXX_COMPILER=clang++-17
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_CXX_COMPILER=clang++-18
           cmake --build build --target fix_fuzz --parallel $(nproc)
 
       - name: Run fuzzer 30s
         run: |
           mkdir -p fuzz_corpus
-          ./build/fix_fuzz fuzz_corpus -max_total_time=30 -jobs=2 -workers=2 \
+          ./build/fix_fuzz fuzz_corpus \
+            -max_total_time=30 -jobs=2 -workers=2 \
             2>&1 | tail -20
 
+  # ---------------------------------------------------------------------------
+  # 3. Benchmark — throughput + comparison speedup
+  # ---------------------------------------------------------------------------
   benchmark:
     name: Benchmark & metrics.json
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-12 liburing-dev cmake ninja-build linux-tools-generic
+          sudo apt-get install -y gcc-13 g++-13 liburing-dev cmake ninja-build
 
       - name: Build
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=g++-12
-          cmake --build build --target fix_bench fix_bench_comparison --parallel $(nproc)
+            -DCMAKE_C_COMPILER=gcc-13 \
+            -DCMAKE_CXX_COMPILER=g++-13
+          cmake --build build \
+            --target fix_bench fix_bench_comparison \
+            --parallel $(nproc)
 
       - name: Run benchmarks
         run: |
@@ -89,14 +107,15 @@ jobs:
             --benchmark_out=metrics.json \
             --benchmark_repetitions=3 \
             --benchmark_report_aggregates_only=true
-          cat metrics.json | python3 -c "
-          import json,sys
-          d = json.load(sys.stdin)
-          for b in d['benchmarks']:
-              name = b['name']
-              if 'Throughput' in name or 'Parse' in name:
-                  print(f\"  {name}: {b.get('items_per_second', b.get('bytes_per_second', 'N/A'))} ops/s\")
-          "
+          python3 - <<'EOF'
+          import json, sys
+          d = json.load(open("metrics.json"))
+          for b in d["benchmarks"]:
+              name = b["name"]
+              if "Throughput" in name or "Parse" in name:
+                  val = b.get("items_per_second", b.get("bytes_per_second", "N/A"))
+                  print(f"  {name}: {val} ops/s")
+          EOF
 
       - name: Run comparison benchmark
         run: |
@@ -105,16 +124,13 @@ jobs:
             --benchmark_out=comparison.json \
             --benchmark_repetitions=3 \
             --benchmark_report_aggregates_only=true
-          cat comparison.json | python3 -c "
-          import json,sys
-          d = json.load(sys.stdin)
-          speedup = None
-          for b in d['benchmarks']:
-              if 'BM_Speedup' in b['name'] and 'speedup_vs_traditional' in b.get('counters', {}):
-                  speedup = b['counters']['speedup_vs_traditional']
-          if speedup:
-              print(f'Speedup vs traditional baseline: {speedup:.1f}x')
-          "
+          python3 - <<'EOF'
+          import json
+          d = json.load(open("comparison.json"))
+          for b in d["benchmarks"]:
+              if "BM_Speedup" in b["name"] and "speedup_vs_traditional" in b.get("counters", {}):
+                  print(f"Speedup vs traditional baseline: {b['counters']['speedup_vs_traditional']:.1f}x")
+          EOF
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -124,22 +140,26 @@ jobs:
             metrics.json
             comparison.json
 
+  # ---------------------------------------------------------------------------
+  # 4. Zero-Alloc Gate — heaptrack must find 0 hot-path mallocs
+  # ---------------------------------------------------------------------------
   heaptrack-gate:
     name: Zero-Alloc Gate (heaptrack)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-12 liburing-dev cmake ninja-build heaptrack
+          sudo apt-get install -y gcc-13 g++-13 liburing-dev cmake ninja-build heaptrack
 
       - name: Build
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=g++-12
+            -DCMAKE_C_COMPILER=gcc-13 \
+            -DCMAKE_CXX_COMPILER=g++-13
           cmake --build build --target fix_bench --parallel $(nproc)
 
       - name: Run heaptrack
@@ -151,27 +171,34 @@ jobs:
           HEAPTRACK_FILE=$(ls heaptrack.fix_bench.*.gz 2>/dev/null | head -1)
           if [ -n "$HEAPTRACK_FILE" ]; then
             heaptrack_print "$HEAPTRACK_FILE" 2>&1 | tee heaptrack_report.txt
-            # Check for allocations in parse path (allow benchmark setup allocs)
             HOT_ALLOCS=$(grep -c "fix::Parser::parse\|fix::parse_fields" heaptrack_report.txt || echo "0")
             echo "Hot-path allocations detected: $HOT_ALLOCS"
             if [ "$HOT_ALLOCS" -gt "0" ]; then
-              echo "FAIL: heap allocations detected on hot path"
+              echo "FAIL: heap allocations on hot path"
               cat heaptrack_report.txt
               exit 1
             fi
           fi
           echo "PASS: zero heap allocations on parse hot path"
 
+  # ---------------------------------------------------------------------------
+  # 5. perf stat — cycles / instructions / branch-misses (informational)
+  # ---------------------------------------------------------------------------
   perf-stat:
     name: perf stat cycles/msg
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-12 liburing-dev cmake ninja-build linux-tools-generic
+          sudo apt-get install -y \
+            gcc-13 g++-13 liburing-dev cmake ninja-build \
+            linux-tools-common linux-tools-generic || true
+          # Make perf available regardless of exact kernel version
+          sudo ln -sf "$(find /usr/lib/linux-tools -name perf 2>/dev/null | head -1)" \
+            /usr/local/bin/perf 2>/dev/null || true
           echo "kernel.perf_event_paranoid=1" | sudo tee -a /etc/sysctl.conf
           sudo sysctl -p
 
@@ -179,16 +206,21 @@ jobs:
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=g++-12
+            -DCMAKE_C_COMPILER=gcc-13 \
+            -DCMAKE_CXX_COMPILER=g++-13
           cmake --build build --target fix_bench --parallel $(nproc)
 
       - name: perf stat
         run: |
-          perf stat -e cycles,instructions,branch-misses,cache-misses \
-            ./build/fix_bench \
-            --benchmark_filter=BM_ParseThroughput \
-            --benchmark_repetitions=1 \
-            2>&1 | tee perf_report.txt
+          if command -v perf &>/dev/null; then
+            perf stat -e cycles,instructions,branch-misses,cache-misses \
+              ./build/fix_bench \
+              --benchmark_filter=BM_ParseThroughput \
+              --benchmark_repetitions=1 \
+              2>&1 | tee perf_report.txt
+          else
+            echo "perf not available on this runner — skipping" | tee perf_report.txt
+          fi
           cat perf_report.txt
 
       - name: Upload perf report
