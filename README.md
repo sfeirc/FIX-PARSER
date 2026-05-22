@@ -21,23 +21,24 @@ A production-grade, zero-heap C++20 FIX 4.2/4.4 protocol parser achieving **14.5
 
 ```mermaid
 flowchart TD
-    NIC["NIC Rx"] --> IORING["io_uring acceptor\n(pre-registered fixed buffers\nbatched syscalls, SQPOLL)"]
+    NIC["NIC Rx"] --> IORING
 
-    subgraph IO["I/O Thread  —  core 0, SO_BUSY_POLL"]
-        IORING --> FRAMER["TcpFramer\ntag-9 BodyLength state machine\nO(1) split-recv() handling"]
-        FRAMER --> SPSC["SPSC Ring Buffer\npower-of-2 · alignas(64) head/tail\nzero false-sharing · acquire/release"]
+    subgraph IO["I/O Thread — core 0, SO_BUSY_POLL"]
+        IORING["io_uring acceptor\npre-registered fixed buffers\nbatched syscalls, SQPOLL"]
+        IORING --> FRAMER["TcpFramer\ntag-9 BodyLength state machine\nO(1) split-recv handling"]
+        FRAMER --> SPSC["SPSC Ring Buffer\npower-of-2, alignas(64) head/tail\nzero false-sharing, acquire/release"]
     end
 
     SPSC --> SIMD
 
-    subgraph PARSER["Parser Thread  —  core 1, SCHED_FIFO"]
-        SIMD["SIMD SOH Scanner\nAVX2 32B/iter · SSE4.2 fallback\nruntime CPU detection"]
-        SIMD --> DISP["Constexpr Dispatch Table 10000\nstd::array&lt;TagHandler,10000&gt;\nO(1) · one load + indirect branch"]
-        DISP --> CTX["ParseContext  ~256 bytes stack\nAll fields: string_view into I/O buf\nZero heap · zero memcpy"]
-        CTX --> MAT["Message Materialisation\nstd::variant&lt;AnyMessage&gt; · 8 types\nC++20 concepts, no vtables"]
-        MAT --> SESSION["Session State Machine\nstd::atomic&lt;SessionState&gt; CAS\nDISCONNECTED→LOGON_SENT→ACTIVE→LOGOUT_SENT"]
-        SESSION --> REORDER["Reorder Buffer  1024 slots\nMessageArena per slot · 256B fixed\nCircular bitmask · gap drain"]
-        REORDER --> CB["Application Callback\non_message → InboundResult\nDelivered / Buffered / Duplicate / GapDetected"]
+    subgraph PARSER["Parser Thread — core 1, SCHED_FIFO"]
+        SIMD["SIMD SOH Scanner\nAVX2 32B/iter, SSE4.2 fallback\nruntime CPU detection"]
+        SIMD --> DISP["Constexpr Dispatch Table 10000\nstd::array&lt;TagHandler,10000&gt;\nO(1), one load + indirect branch"]
+        DISP --> CTX["ParseContext ~256 bytes stack\nAll fields: string_view into I/O buf\nZero heap, zero memcpy"]
+        CTX --> MAT["Message Materialisation\nstd::variant&lt;AnyMessage&gt; 8 types\nC++20 concepts, no vtables"]
+        MAT --> SESSION["Session State Machine\nstd::atomic&lt;SessionState&gt; CAS\nDISCONNECTED, LOGON_SENT, ACTIVE, LOGOUT_SENT"]
+        SESSION --> REORDER["Reorder Buffer 1024 slots\nMessageArena per slot, 256B fixed\nCircular bitmask, gap drain"]
+        REORDER --> CB["Application Callback\non_message returns InboundResult\nDelivered / Buffered / Duplicate / GapDetected"]
     end
 
     style IO fill:#161b22,stroke:#30363d,color:#e6edf3
@@ -109,16 +110,22 @@ Both engines parse the same byte-for-byte FIX corpus (NewOrderSingle, ExecutionR
 ### Stack Frame: ParseContext (~256 bytes)
 
 ```mermaid
-block-beta
-  columns 1
-  block:PC["ParseContext  —  ~256 bytes  (stack-allocated, L1-resident, auto-destroyed)"]
-    columns 1
-    fb["std::span&lt;const char&gt; frame_buffer  16 B\n→ zero-copy pointer into SPSC I/O buffer"]
-    hdr["FIX Header fields  96 B\nBeginString · BodyLength · MsgType\nSenderCompID · TargetCompID · SendingTime …\n(all std::string_view — no copies)"]
-    app["Message-specific fields  80 B\nNewOrderSingle: ClOrdID, Side, Qty, Price …\nExecutionReport: ExecID, OrdStatus, LastQty …\n(union-like — only one type active per parse)"]
-    trl["Trailer fields  48 B\nSignatureLength · Signature · Checksum\n(string_view into frame_buffer)"]
-    ret["Return  std::variant&lt;AnyMessage, ParseError&gt;  32 B\nfits in registers on x86-64"]
-  end
+flowchart TD
+    title["ParseContext — ~256 bytes — stack-allocated, L1-resident, auto-destroyed"]
+    fb["📌 frame_buffer  16 B\nstd::span&lt;const char&gt;\nzero-copy pointer into SPSC I/O buffer"]
+    hdr["📋 FIX Header fields  96 B\nBeginString · BodyLength · MsgType\nSenderCompID · TargetCompID · SendingTime\n— all std::string_view, no copies —"]
+    app["📨 Message-specific fields  80 B\nNewOrderSingle: ClOrdID · Side · Qty · Price\nExecutionReport: ExecID · OrdStatus · LastQty\n— union-like, one type active per parse —"]
+    trl["📋 Trailer fields  48 B\nSignatureLength · Signature · Checksum\n— string_view into frame_buffer —"]
+    ret["↩ Return value  32 B\nstd::variant&lt;AnyMessage, ParseError&gt;\nfits in registers on x86-64"]
+
+    title --> fb --> hdr --> app --> trl --> ret
+
+    style title fill:#1f2937,stroke:#4b5563,color:#f9fafb
+    style fb   fill:#1e3a5f,stroke:#3b82f6,color:#bfdbfe
+    style hdr  fill:#1e3a5f,stroke:#3b82f6,color:#bfdbfe
+    style app  fill:#1e3a5f,stroke:#3b82f6,color:#bfdbfe
+    style trl  fill:#1e3a5f,stroke:#3b82f6,color:#bfdbfe
+    style ret  fill:#14532d,stroke:#22c55e,color:#bbf7d0
 ```
 
 Every field is a `std::string_view` into the original I/O buffer — **no copies, no heap**. The SPSC ring slot outlives the `ParseContext` because the consumer must call `consume()` before releasing it.
@@ -134,30 +141,31 @@ Every field is a `std::string_view` into the original I/O buffer — **no copies
 ### SPSC Ring Buffer: Cache-Line Isolation
 
 ```mermaid
-block-beta
-  columns 3
+flowchart LR
+    subgraph PROD["I/O Thread — core 0 (producer)"]
+        CLA["Cache line A  64 B\nproducer_pos  atomic&lt;size_t&gt;  8 B\n_padding[56]  unused"]
+    end
 
-  space
-  prod_label["I/O Thread\n(producer)"]
-  space
+    subgraph GAP[" "]
+        SEP(["64 bytes apart\nno overlap"])
+    end
 
-  space
-  P["Cache line A  64 B\nproducer_pos  atomic&lt;size_t&gt;\n+ 56 B padding"]:1
-  space
+    subgraph CONS["Parser Thread — core 1 (consumer)"]
+        CLB["Cache line B  64 B\nconsumer_pos  atomic&lt;size_t&gt;  8 B\n_padding[56]  unused"]
+    end
 
-  space
-  gap["← 64 bytes apart — no overlap →"]:1
-  space
+    subgraph DATA["Ring buffer  —  power-of-2 slots"]
+        R["buf[0] … buf[1023]\nindexed by pos &amp; 1023\nstore release / load acquire"]
+    end
 
-  space
-  C["Cache line B  64 B\nconsumer_pos  atomic&lt;size_t&gt;\n+ 56 B padding"]:1
-  space
+    CLA -->|"write producer_pos\n(memory_order_release)"| R
+    CLB -->|"read consumer_pos\n(memory_order_acquire)"| R
 
-  space
-  cons_label["Parser Thread\n(consumer)"]
-  space
-
-  data["Ring slots  [0 … 1023]\nbuf[producer_pos & 1023] = message  (store release)\nbuf[consumer_pos & 1023]            (load acquire)"]:3
+    style PROD fill:#1e3a5f,stroke:#3b82f6,color:#bfdbfe
+    style CONS fill:#14532d,stroke:#22c55e,color:#bbf7d0
+    style GAP  fill:#0d1117,stroke:#0d1117,color:#6b7280
+    style SEP  fill:#0d1117,stroke:#374151,color:#9ca3af
+    style DATA fill:#1f2937,stroke:#4b5563,color:#f9fafb
 ```
 
 Separating the two counters onto **different cache lines** means the producer never invalidates the consumer's cache line and vice versa. False-sharing would force a cross-core coherency round-trip (~100+ cycles) on every operation.
@@ -225,25 +233,28 @@ FIX tags are 1–5 digit integers (`1`–`10100`). Every incoming tag must be ro
 flowchart LR
     TAG["Parsed tag\ne.g. 35"]
 
-    subgraph SWITCH["❌ switch(tag)  —  O(lg n) / unpredictable"]
+    subgraph SWITCH["switch(tag) — O(lg n) — unpredictable"]
         direction TB
-        S1["cmpl $8, %eax\nje handle_begin_string"]
-        S2["cmpl $9, %eax\nje handle_body_length"]
-        S3["cmpl $35, %eax\nje handle_msg_type"]
-        SD["… 9 996 more comparisons …"]
+        S1["cmp 8, tag → jump handle_begin_string"]
+        S2["cmp 9, tag → jump handle_body_length"]
+        S3["cmp 35, tag → jump handle_msg_type"]
+        SD["9 996 more comparisons..."]
         S1 --> S2 --> S3 --> SD
     end
 
-    subgraph ARRAY["✅ kDispatchTable[tag]  —  O(1) / always predicted"]
+    subgraph ARRAY["kDispatchTable[tag] — O(1) — always predicted"]
         direction TB
-        A1["mov  kDispatchTable@GOTPCREL, %rax"]
-        A2["mov  (%rax, %rdi, 8), %rcx   ← one load"]
-        A3["call *%rcx                    ← one indirect branch"]
+        A1["load base address of kDispatchTable"]
+        A2["load ptr at base + tag x 8  — one memory op"]
+        A3["call ptr  — one indirect branch"]
         A1 --> A2 --> A3
     end
 
     TAG --> SWITCH
     TAG --> ARRAY
+
+    style SWITCH fill:#3b1f1f,stroke:#ef4444,color:#fecaca
+    style ARRAY  fill:#14532d,stroke:#22c55e,color:#bbf7d0
 ```
 
 #### Switch approach (what we rejected)
