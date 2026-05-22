@@ -4,24 +4,11 @@ A production-grade, zero-heap C++20 FIX 4.2/4.4 protocol parser achieving **14.5
 
 ## Performance at a Glance
 
-```
-Throughput ─────────────────────────────────────── messages / second
- BM_ParseThroughput        ████████████████████████████████████  14.5 M msgs/s
- BM_ParseNewOrderSingle    ██████████████████████████████████    13.5 M msgs/s
- Traditional baseline       ████                                   2.8 M msgs/s
-                           0         5M        10M        15M
-                           └────────────────────────────────┘
+![Throughput comparison](docs/images/throughput.png)
 
-Latency ────── BM_ParseLatencyHDR (10 million iterations · validate_checksum=true)
- p50         ██████████████████████████████████████████  110 ns
- p95         ██████████████████████████████████████████  110 ns
- p99         ██████████████████████████████████████████  110 ns
- p99.9       ███████████████████████████████████████████  180 ns
- p99.99      ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  2.4 µs  (OS scheduling)
- max         ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   28 µs  (1 outlier in 10M)
-                           0        500ns      1µs       2µs
-                           └────────────────────────────────┘
-```
+![Latency percentile distribution](docs/images/latency_percentiles.png)
+
+> Charts generated from real benchmark output (`scripts/gen_charts.py`). Run `cmake --build build --target bench` then `python3 scripts/gen_charts.py` to reproduce.
 
 **Speedup vs. traditional QuickFIX-style baseline:**
 - **≥4.5× throughput**: 14.5M vs 2.8M msgs/s
@@ -32,108 +19,29 @@ Latency ────── BM_ParseLatencyHDR (10 million iterations · validate
 
 ## Full Pipeline Architecture
 
-```
-╔════════════════════════════════════════════════════════════════════════════╗
-║                       FIX Message Processing Pipeline                      ║
-╚════════════════════════════════════════════════════════════════════════════╝
+```mermaid
+flowchart TD
+    NIC["NIC Rx"] --> IORING["io_uring acceptor\n(pre-registered fixed buffers\nbatched syscalls, SQPOLL)"]
 
-┌──────────────────────────────────────────────────────────────────────────┐
-│ I/O THREAD (Linux io_uring acceptor with CPU affinity)                   │
-├──────────────────────────────────────────────────────────────────────────┤
-│                                                                           │
-│  NIC Rx → io_uring submission ring → kernel → fixed pre-registered buf   │
-│           (no page faults, batched syscalls, SQPOLL mode ready)          │
-│                                           │                              │
-│                                           ▼                              │
-│  ┌─────────────────────────────────────────────────────────────────┐    │
-│  │ TCP Framer (tag 9 BodyLength state machine)                     │    │
-│  │  · Handles split recv() across TCP segment boundaries           │    │
-│  │  · Minimal state: [BeginString idx, BodyLength, body ptr]       │    │
-│  │  · O(1) framing with zero copy — raw span into I/O buf          │    │
-│  └─────────────────────────────────────────────────────────────────┘    │
-│                                           │                              │
-│                                           ▼                              │
-│  ┌─────────────────────────────────────────────────────────────────┐    │
-│  │ SPSC Ring Buffer (power-of-2, producer wraps)                   │    │
-│  │  · 2 atomics: producer_pos, consumer_pos w/ acquire/release     │    │
-│  │  · Cache-line isolation: zero false-sharing (verified cpuid)    │    │
-│  │  · Lock-free: no mutexes, bounded latency jitter                │    │
-│  └─────────────────────────────────────────────────────────────────┘    │
-│                                           │                              │
-└───────────────────────────────────────────┼──────────────────────────────┘
-                                            │
-┌───────────────────────────────────────────┼──────────────────────────────┐
-│ PARSER THREAD (dedicated core, RT scheduling, busy-wait receive)         │
-├───────────────────────────────────────────┼──────────────────────────────┤
-│                                           │                              │
-│                                           ▼                              │
-│  ┌─────────────────────────────────────────────────────────────────┐    │
-│  │ SIMD SOH Scanner (FIX field delimiter search)                   │    │
-│  │  · AVX2: _mm256_cmpeq_epi8 → _mm256_movemask_epi8 = 32B/iter   │    │
-│  │  · SSE4.2: 16B/iter, scalar fallback with runtime detection     │    │
-│  │  · Finds tag=value pairs in 200-byte msg in 6 operations       │    │
-│  └─────────────────────────────────────────────────────────────────┘    │
-│                                           │                              │
-│                                           ▼                              │
-│  ┌─────────────────────────────────────────────────────────────────┐    │
-│  │ Constexpr Dispatch Table [10000]TagHandler (O(1) lookup)        │    │
-│  │  · std::array<TagHandler, 10000> indexed by tag number          │    │
-│  │  · No switch, no branches, one array load + indirect call       │    │
-│  │  · Branch predictor focuses on actual message logic, not dispatch│    │
-│  │  · Each TagHandler extracts field value via string_view         │    │
-│  └─────────────────────────────────────────────────────────────────┘    │
-│                                           │                              │
-│                                           ▼                              │
-│  ┌─────────────────────────────────────────────────────────────────┐    │
-│  │ ParseContext (stack-allocated ~256 bytes)                       │    │
-│  │  · std::span<const char> frame_buffer (I/O buffer reference)    │    │
-│  │  · Header: BeginString, BodyLength, MsgType, SenderCompID, etc. │    │
-│  │  · Trailer: SignatureLength, Signature, Checksum               │    │
-│  │  · All fields: std::string_view (zero-copy into frame_buffer)   │    │
-│  │  · materialize() → std::variant<AnyMessage> per-type dispatch   │    │
-│  └─────────────────────────────────────────────────────────────────┘    │
-│                                           │                              │
-│                                           ▼                              │
-│  ┌─────────────────────────────────────────────────────────────────┐    │
-│  │ Message Materialization (type dispatch)                         │    │
-│  │  · variant<NewOrderSingle, ExecutionReport, ... (8 types)>      │    │
-│  │  · Constexpr concept enforcement: FIXMessage<T>                │    │
-│  │  · Type-safe validation without virtual dispatch (no vtables)   │    │
-│  └─────────────────────────────────────────────────────────────────┘    │
-│                                           │                              │
-│                                           ▼                              │
-│  ┌─────────────────────────────────────────────────────────────────┐    │
-│  │ FIX Session State Machine (lock-free atomic transitions)        │    │
-│  │  · States: DISCONNECTED → LOGON_SENT → ACTIVE → LOGOUT_SENT    │    │
-│  │  · std::atomic<SessionState> with CAS loop validation           │    │
-│  │  · Monitors link metrics across cores without mutex             │    │
-│  └─────────────────────────────────────────────────────────────────┘    │
-│                                           │                              │
-│                                           ▼                              │
-│  ┌─────────────────────────────────────────────────────────────────┐    │
-│  │ Sequence Gap Detection & Reorder Buffer (1024 slots)            │    │
-│  │  · Each slot: MessageArena (owns string storage for dropped msg)│    │
-│  │  · Circular buffer with gap-fill drain sequence                 │    │
-│  │  · Decouples fast-path parsing from ordering guarantees         │    │
-│  └─────────────────────────────────────────────────────────────────┘    │
-│                                           │                              │
-│                                           ▼                              │
-│  ┌─────────────────────────────────────────────────────────────────┐    │
-│  │ Application Callback (on_message<T>(...) → InboundResult)       │    │
-│  │  · User handler processes message type-safely                   │    │
-│  │  · Returns: kAccepted, kRejected, or kGapDetected               │    │
-│  │  · Non-blocking: latency isolation from downstream processing   │    │
-│  └─────────────────────────────────────────────────────────────────┘    │
-│                                                                           │
-└───────────────────────────────────────────────────────────────────────────┘
+    subgraph IO["I/O Thread  —  core 0, SO_BUSY_POLL"]
+        IORING --> FRAMER["TcpFramer\ntag-9 BodyLength state machine\nO(1) split-recv() handling"]
+        FRAMER --> SPSC["SPSC Ring Buffer\npower-of-2 · alignas(64) head/tail\nzero false-sharing · acquire/release"]
+    end
 
-═══════════════════════════════════════════════════════════════════════════════
+    SPSC --> SIMD
 
-Key Design Constraints:
-  - Parsing Thread: single-core, locked to a real-time CPU via sched_setaffinity()
-  - I/O Thread: separate core with SO_BUSY_POLL for sub-microsecond wake latency
-  - No blocking syscalls on parsing path (poll() driven by timer or io_uring cqe)
-  - Memory: all msg data lives in SPSC ring buffers (no heap, no alloc/free cycles)
+    subgraph PARSER["Parser Thread  —  core 1, SCHED_FIFO"]
+        SIMD["SIMD SOH Scanner\nAVX2 32B/iter · SSE4.2 fallback\nruntime CPU detection"]
+        SIMD --> DISP["Constexpr Dispatch Table 10000\nstd::array&lt;TagHandler,10000&gt;\nO(1) · one load + indirect branch"]
+        DISP --> CTX["ParseContext  ~256 bytes stack\nAll fields: string_view into I/O buf\nZero heap · zero memcpy"]
+        CTX --> MAT["Message Materialisation\nstd::variant&lt;AnyMessage&gt; · 8 types\nC++20 concepts, no vtables"]
+        MAT --> SESSION["Session State Machine\nstd::atomic&lt;SessionState&gt; CAS\nDISCONNECTED→LOGON_SENT→ACTIVE→LOGOUT_SENT"]
+        SESSION --> REORDER["Reorder Buffer  1024 slots\nMessageArena per slot · 256B fixed\nCircular bitmask · gap drain"]
+        REORDER --> CB["Application Callback\non_message → InboundResult\nDelivered / Buffered / Duplicate / GapDetected"]
+    end
+
+    style IO fill:#161b22,stroke:#30363d,color:#e6edf3
+    style PARSER fill:#0d1117,stroke:#30363d,color:#e6edf3
 ```
 
 ---
@@ -312,6 +220,8 @@ Lock-free operations (acquire/release ordering):
 
 ## SIMD Field Scanner: AVX2 vs. Scalar
 
+![SIMD bandwidth comparison](docs/images/simd_bandwidth.png)
+
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │  FIX Field Delimiter (SOH = 0x01) Scanner: Scalar vs. SIMD      │
@@ -446,152 +356,72 @@ Lock-free operations (acquire/release ordering):
 
 ## TCP Message Framing: Handling Split recv()
 
+```mermaid
+sequenceDiagram
+    participant K as Kernel TCP buffer
+    participant F as TcpFramer
+    participant P as Parser
+
+    K->>F: recv() → 80 bytes<br/>"8=FIX.4.4␁9=108␁35=D␁49=SENDER…" (partial)
+    Note over F: Scans header: finds tag 9 = 108<br/>frame_size = header(14) + body(108) + trailer(7) = 129
+    F-->>P: next_message() → {} (incomplete, need 129 bytes, have 80)
+
+    K->>F: recv() → 60 bytes (rest of message + start of next)
+    Note over F: buffered = 140 bytes ≥ frame_size(129) ✓
+    F->>P: next_message() → span[0..129]  (complete NOS)
+    Note over F: 11 bytes remain in buffer (start of next message)
+
+    K->>F: recv() → 118 bytes
+    Note over F: buffered = 129, tag 9 = 118<br/>frame_size = 129+7 = 136, have 129 < 136
+    F-->>P: next_message() → {} (still incomplete)
+
+    K->>F: recv() → 20 bytes
+    Note over F: buffered = 149 ≥ 136 ✓
+    F->>P: next_message() → span[0..136]  (complete ExecutionReport)
 ```
-┌────────────────────────────────────────────────────────────────────┐
-│  TCP Framing Problem: recv() may split a FIX message mid-payload   │
-├────────────────────────────────────────────────────────────────────┤
-│                                                                    │
-│  Raw TCP segments (unreliable split points):                       │
-│  ─────────────────────────────────────────                         │
-│                                                                    │
-│  Segment 1 (1460 bytes):                                           │
-│  ┌────────────────────────────────────────────────────────────┐  │
-│  │ 8=FIX.4.4\x019=148\x0135=D\x0149=SENDER\x0156=TARGET\x01  │  │
-│  │ 34=1\x0152=20240512-12:30:45\x0111=ORDER123\x0155=EUR/USD │  │
-│  │ 54=1\x0138=1000000\x0140=2\x0144=1.0950\x0151=1000000    │  │
-│  │ \x01108=30\x0110=123\x01                [TRUNCATED HERE]  │  │
-│  └────────────────────────────────────────────────────────────┘  │
-│                                                 ↓                   │
-│  (next segment arrives from kernel buffer)                        │
-│                                                                    │
-│  Segment 2 (64 bytes):                                             │
-│  ┌────────────────────────────────────────────────────────────┐  │
-│  │ 8=FIX.4.4\x019=87\x0135=8\x0149=SENDER\x0156=TARGET\x01  │  │
-│  │ 34=2\x0152=20240512-12:30:45.123\x0137=ORDER123\x0139=2  │  │
-│  │ \x0110=456\x01 [next message starts here]                 │  │
-│  └────────────────────────────────────────────────────────────┘  │
-│                                                                    │
-│  TcpFramer State Machine (O(1) BodyLength framing):                │
-│  ──────────────────────────────────────────────────              │
-│                                                                    │
-│  State 1: Accumulate bytes until we see tag 9 (BodyLength)        │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │ incoming: 8=FIX.4.4\x019=148\x0135=D\x01...             │   │
-│  │           ^                   ^                          │   │
-│  │           begin_string_idx    body_length_idx            │   │
-│  │                                                          │   │
-│  │ → Parse BodyLength = 148 (integer value after tag 9)    │   │
-│  │ → Frame size = BeginString (9) + BodyLength (148) + 1   │   │
-│  │             = 158 bytes (excluding tag 10 checksum)     │   │
-│  └──────────────────────────────────────────────────────────┘   │
-│                                                                    │
-│  State 2: Check if we have [BeginString...Checksum] complete     │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │ received_len = 1460                                      │   │
-│  │ frame_size = 158 + 5 (tag 10=XXX\x01) = 163              │   │
-│  │                                                          │   │
-│  │ if (received_len >= frame_size) {                        │   │
-│  │     return { raw = buf[begin : begin+frame_size],        │   │
-│  │             consumed = frame_size };                     │   │
-│  │ } else {                                                 │   │
-│  │     // Wait for more segments; buffer state in TcpFramer │   │
-│  │     return { raw = {}, consumed = 0 };                   │   │
-│  │ }                                                        │   │
-│  └──────────────────────────────────────────────────────────┘   │
-│                                                                    │
-│  State 3: Next recv() call delivers Segment 2                     │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │ TcpFramer remembers: need 163 bytes total                │   │
-│  │ previous_buf + new_segment = 1460 + 64 = 1524 bytes      │   │
-│  │                                                          │   │
-│  │ Now: received_len (1524) >= frame_size (163) ✓           │   │
-│  │ → Extract and return the complete 163-byte frame         │   │
-│  │ → Advance state to prepare for next frame in the buffer  │   │
-│  └──────────────────────────────────────────────────────────┘   │
-│                                                                    │
-│  Why O(1)?                                                        │
-│  ──────────                                                       │
-│  · Tag 9 (BodyLength) always precedes tag 35 (MsgType)           │
-│  · Once we see tag 9 value, we know exact frame size             │
-│  · No need to scan for tag 10 (checksum) — position is known     │
-│  · TcpFramer.process_recv() = single pass O(n) to find tag 9,    │
-│    then O(1) boundary check                                      │
-│                                                                    │
-└────────────────────────────────────────────────────────────────────┘
-```
+
+**Why O(1)?** Tag 9 (`BodyLength`) always precedes tag 35 (`MsgType`) per FIX spec. Once `TcpFramer` sees the tag-9 value it knows the exact frame boundary — no need to scan for the tag-10 checksum position.
 
 ---
 
 ## Sequence Gap Detection: Circular Reorder Buffer
 
+```mermaid
+sequenceDiagram
+    participant NET as Network
+    participant SM as Session::on_message()
+    participant BUF as Reorder Buffer[1024]
+    participant APP as Application Callback
+
+    Note over SM: expected = 100
+
+    NET->>SM: seq=102  (gap!)
+    SM->>BUF: store slot[102 & 1023]<br/>intern_to_arena → self-contained
+    SM-->>NET: on_resend_request(100, 102)
+    Note over SM: GapDetected — expected still 100
+
+    NET->>SM: seq=103
+    SM->>BUF: store slot[103 & 1023]
+    Note over SM: Buffered (gap already open)
+
+    NET->>SM: seq=100  (gap filled)
+    SM->>APP: deliver seq=100
+    Note over SM: drain_reorder_buf()
+    SM->>BUF: check slot[101 & 1023] → empty, stop
+    Note over SM: expected = 101
+
+    NET->>SM: seq=101  (fills second gap)
+    SM->>APP: deliver seq=101
+    Note over SM: drain_reorder_buf()
+    SM->>BUF: check slot[102 & 1023] → occupied ✓
+    SM->>APP: deliver seq=102
+    SM->>BUF: check slot[103 & 1023] → occupied ✓
+    SM->>APP: deliver seq=103
+    SM->>BUF: check slot[104 & 1023] → empty, stop
+    Note over SM: expected = 104
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│  Handling Out-of-Order Messages: Circular Reorder Buffer (1024)   │
-├──────────────────────────────────────────────────────────────────┤
-│                                                                  │
-│  Problem: FIX requires strictly increasing sequence numbers.     │
-│  Some transports (UDP, ITCH multicast) may deliver out-of-order. │
-│  Solution: Reorder buffer detects gaps and drains in-order.      │
-│                                                                  │
-│  Incoming sequence: 100, 101, 102, 103, 104 (expected: 100)     │
-│  ──────────────────────────────────────────────────────────      │
-│  Time Event                     State                            │
-│  ──── ─────────────────────── ─────────────────────────────   │
-│  T0   rcv seq=102             expected=100, gap [100, 102)      │
-│       → store in buf[102 & 1023] with MessageArena             │
-│       → request retransmit [100, 102)                          │
-│                                                                  │
-│  T1   rcv seq=100 (fill)      expected=100, match! → accept     │
-│       → drain: 100 → on_message() callback                      │
-│       → check buf[101 & 1023] → filled? no, stop drain         │
-│       → expected now = 101                                      │
-│                                                                  │
-│  T2   rcv seq=103             expected=101, gap again           │
-│       → store buf[103 & 1023]                                   │
-│                                                                  │
-│  T3   rcv seq=101 (fill)      expected=101, match! → accept     │
-│       → drain: 101 → on_message()                              │
-│       → check buf[102 & 1023] → filled? yes!                   │
-│       → drain: 102 → on_message()                              │
-│       → check buf[103 & 1023] → filled? yes!                   │
-│       → drain: 103 → on_message()                              │
-│       → check buf[104 & 1023] → filled? no, stop               │
-│       → expected now = 104                                      │
-│                                                                  │
-│  Circular Buffer Layout:                                        │
-│  ───────────────────────                                        │
-│                                                                  │
-│   ┌──────────────────────────────────────────────────────────┐  │
-│   │ Reorder[1024] = [MessageArena, MessageArena, ...]        │  │
-│   │                                                          │  │
-│   │ Each slot: MessageArena (owns parsed message data)       │  │
-│   │   ├─ std::vector<char> buffer (where string_view data)  │  │
-│   │   ├─ ParseResult (variant<AnyMessage, ParseError>)      │  │
-│   │   └─ seq_num: u32 (validation, can wrap with seq mod)   │  │
-│   │                                                          │  │
-│   │ Indexing: reorder_buf[seq_num & 1023] = arena           │  │
-│   │ (power-of-2 mask replaces modulo division)              │  │
-│   └──────────────────────────────────────────────────────────┘  │
-│                                                                  │
-│  Lifetime Management:                                           │
-│  ───────────────────                                            │
-│   1. On gap: MessageArena allocated (owns buffer, parsed msg)   │
-│   2. On fill: arena→on_message() called; arena destroyed        │
-│   3. If reorder buf wraps (gap never filled):                   │
-│      → old arena still in slot → overwritten next cycle         │
-│      → ~1024 message gap tolerance (32KB+ buffer space)         │
-│                                                                  │
-│  Why separate MessageArena?                                     │
-│  ──────────────────────────                                     │
-│   · Fast path (in-order): ParseContext on stack, no alloc       │
-│   · Slow path (gap):     arena heap-allocated once, lifetime    │
-│                          bound to reorder slot                  │
-│   · string_view in ParseContext can't outlive frame buffer      │
-│   · MessageArena gives string_view a new home (its buffer)      │
-│   · Cost: ~1KB per gap (acceptable for link quality monitoring) │
-│                                                                  │
-└──────────────────────────────────────────────────────────────────┘
-```
+
+Each `ReorderSlot` embeds a `MessageArena` (256-byte fixed `char` array). `intern_to_arena()` copies all `string_view` fields into the arena so the slot is fully self-contained once the I/O buffer is released — **zero heap allocation** on both the fast path (in-order) and the slow path (gap buffering).
 
 ---
 
@@ -676,6 +506,17 @@ Traditional `recv(2)` syscall incurs ~100ns kernel entry/exit overhead per call.
 **Fallback**: On platforms without io_uring, we fall back to `poll(2)`-based receiving (still low latency, ~1µs vs. ~100ns).
 
 ### WHY: std::atomic Session State Machine (not mutex)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Disconnected
+    Disconnected --> LogonSent   : initiate_logon()
+    Disconnected --> Active      : recv Logon (passive accept)
+    LogonSent    --> Active      : recv Logon
+    Active       --> LogoutSent  : initiate_logout()
+    Active       --> Disconnected: recv Logout
+    LogoutSent   --> Disconnected: recv Logout / timeout
+```
 
 Session state transitions (DISCONNECTED → LOGON_SENT → ACTIVE → LOGOUT_SENT) are infrequent (once per session lifetime) but must be visible across threads:
 
@@ -837,37 +678,7 @@ ParseResult parse(std::span<const char> buf, bool validate_checksum) noexcept {
 
 Both parsers run on identical FIX message corpus:
 
-```
-┌────────────────────────────────────────────────────────────────────┐
-│ Benchmark Results: Traditional vs. Zero-Alloc                       │
-├────────────────────────────────────────────────────────────────────┤
-│                                                                    │
-│ BM_ParseThroughput (14.5M msg/s):                                 │
-│  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  │
-│  Ours         ████████████████████████████████████████ 14.5 M    │
-│  Traditional  ████                                      2.8 M    │
-│  Speedup:     5.2×                                               │
-│                                                                    │
-│ BM_ParseLatency p50 (98ns):                                       │
-│  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  │
-│  Ours         ██████████████████                       98 ns     │
-│  Traditional  ████████████████████████████████ 320 ns           │
-│  Speedup:     3.3×                                               │
-│                                                                    │
-│ Heap Allocations Per Message:                                     │
-│  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  │
-│  Ours         ░ 0                                                 │
-│  Traditional  ████████████████ 16–18                             │
-│  Improvement: Eliminates malloc/free overhead entirely            │
-│                                                                    │
-│ L1 Cache Miss Rate:                                               │
-│  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  │
-│  Ours         ░░ 0.1%                                             │
-│  Traditional  ████ 4.2%                                          │
-│  Improvement: 42× fewer misses (ParseContext + dispatch table)   │
-│                                                                    │
-└────────────────────────────────────────────────────────────────────┘
-```
+![Speedup vs traditional baseline](docs/images/speedup.png)
 
 ### Why the Speedup?
 
@@ -917,7 +728,7 @@ cmake -B build -G Ninja \
 # Build library and test executable
 cmake --build build --parallel
 
-# Run all tests (49 passing, 0 failing)
+# Run all tests (62 passing, 0 failing)
 ctest --test-dir build --output-on-failure
 
 # Verbose test output with timing
@@ -981,7 +792,7 @@ GitHub Actions workflow (`.github/workflows/ci.yml`):
 
 | Job                   | Purpose                                           | Gating |
 |-----------------------|---------------------------------------------------|--------|
-| **build-test**        | Compile all targets, run 49 tests                | Fail if tests ≠ 49 passing |
+| **build-test**        | Compile all targets, run 62 tests                | Fail if any test fails |
 | **bench**             | Measure hot-path latency/throughput; upload artifact | Log metrics, no hard gate |
 | **heaptrack**         | Run heaptrack to verify zero heap allocations   | Fail if malloc count > 0   |
 | **perf-stat**         | CPU cache misses, branch mispredictions, cycles | Informational, detect regressions |
