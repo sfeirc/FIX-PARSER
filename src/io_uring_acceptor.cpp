@@ -52,15 +52,6 @@ void set_tcp_nodelay(int fd) noexcept {
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
-// Locate the start of a FIX message frame: "8=FIX".
-// Returns pointer to '8', or nullptr if not found in [p, end).
-[[nodiscard]] const char* find_fix_begin(const char* p, const char* end) noexcept {
-    for (; p + 1 < end; ++p) {
-        if (p[0] == '8' && p[1] == '=') return p;
-    }
-    return nullptr;
-}
-
 // Parse the body-length value from a tag-9 field.
 // Expects the cursor to be positioned at the first digit after "9=".
 // Returns the body length, and advances *pp past the trailing SOH.
@@ -252,7 +243,7 @@ uint32_t IOUringAcceptor::push_messages(int buf_idx, uint32_t len,
             break; // ring full — leave data in buffer for next iteration
         }
 
-        std::memcpy(slot->data, data + consumed, msg_len);
+        std::memcpy(slot->data.data(), data + consumed, msg_len);
         ring.commit(msg_len);
 
         stats.messages_pushed.fetch_add(1, std::memory_order_relaxed);
@@ -292,7 +283,7 @@ void IOUringAcceptor::run(SPSCRing<65536, 64>& output_ring) noexcept {
             if (op == OpType::kAccept) {
                 // res is the new client fd.
                 if (res >= 0) {
-                    set_nonblocking(res);
+                    (void)set_nonblocking(res);
                     set_tcp_nodelay(res);
 
                     // Find a free buffer slot.
