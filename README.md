@@ -79,17 +79,14 @@ Measured on: **4955 MHz 24-core CPU, GCC 15.2, -O3 -march=native -mavx2, Linux 6
 
 Both engines parse the same byte-for-byte FIX corpus (NewOrderSingle, ExecutionReport, LogonRequest, LogoutResponse).
 
-```
-Architecture Comparison:
-                           │ Traditional (QuickFIX-style)  │ ours (zero-alloc)
-───────────────────────────┼──────────────────────────────┼────────────────────
-Message Storage            │ std::unordered_map           │ stack-allocated struct
-Heap Allocations/Message   │ 16–20 (per field + key)      │ 0
-String Storage             │ std::string (deep copy)      │ std::string_view
-Field Lookup               │ unordered_map::find O(1) avg │ constexpr array O(1)
-SOH Scan                   │ scalar memchr() 1B/cycle     │ AVX2 32B/cycle
-Checksum Calculation       │ scalar byte loop             │ AVX2 VALU _sad_epu8
-```
+| Aspect | Traditional (QuickFIX-style) | Ours (zero-alloc) |
+|---|---|---|
+| Message storage | `std::unordered_map` | Stack `ParseContext` |
+| Heap allocs / msg | 16–20 (per field + key) | **0** |
+| String storage | `std::string` (deep copy) | `std::string_view` (zero-copy) |
+| Field lookup | `unordered_map::find` O(1) avg | Constexpr array O(1) |
+| SOH scan | `memchr` scalar 1B/cycle | AVX2 32B/cycle |
+| Checksum | Scalar byte loop | AVX2 `_mm256_sad_epu8` |
 
 | Metric                | Traditional | Ours       | Speedup     |
 |-----------------------|-------------|------------|-------------|
@@ -111,109 +108,66 @@ Checksum Calculation       │ scalar byte loop             │ AVX2 VALU _sad_e
 
 ### Stack Frame: ParseContext (~256 bytes)
 
+```mermaid
+block-beta
+  columns 1
+  block:PC["ParseContext  —  ~256 bytes  (stack-allocated, L1-resident, auto-destroyed)"]
+    columns 1
+    fb["std::span&lt;const char&gt; frame_buffer  16 B\n→ zero-copy pointer into SPSC I/O buffer"]
+    hdr["FIX Header fields  96 B\nBeginString · BodyLength · MsgType\nSenderCompID · TargetCompID · SendingTime …\n(all std::string_view — no copies)"]
+    app["Message-specific fields  80 B\nNewOrderSingle: ClOrdID, Side, Qty, Price …\nExecutionReport: ExecID, OrdStatus, LastQty …\n(union-like — only one type active per parse)"]
+    trl["Trailer fields  48 B\nSignatureLength · Signature · Checksum\n(string_view into frame_buffer)"]
+    ret["Return  std::variant&lt;AnyMessage, ParseError&gt;  32 B\nfits in registers on x86-64"]
+  end
 ```
-┌────────────────────────────────────────────────────────────────┐
-│                   Parser::parse() Stack Frame                  │
-├────────────────────────────────────────────────────────────────┤
-│                                                                │
-│  ParseContext (256 bytes, L1-resident, auto-destroyed)        │
-│  ┌─────────────────────────────────────────────────────────┐  │
-│  │ std::span<const char> frame_buffer (16 bytes)           │  │
-│  │  → points to I/O buf from SPSC ring, zero-copy lifetime │  │
-│  ├─────────────────────────────────────────────────────────┤  │
-│  │ FIX Header fields (96 bytes)                            │  │
-│  │  ├─ BeginString (8 bytes, string_view)                  │  │
-│  │  ├─ BodyLength (8 bytes, string_view)                   │  │
-│  │  ├─ MsgType (8 bytes, string_view)                      │  │
-│  │  ├─ SenderCompID (8 bytes, string_view)                 │  │
-│  │  ├─ TargetCompID (8 bytes, string_view)                 │  │
-│  │  └─ ... (40 more bytes for other header fields)         │  │
-│  ├─────────────────────────────────────────────────────────┤  │
-│  │ Message-Type Specific Fields (80 bytes)                 │  │
-│  │  ├─ NewOrderSingle: ClOrdID, Qty, Price, OrderType...  │  │
-│  │  ├─ (union-like, only one msg type active per parse)    │  │
-│  │  └─ All as string_view, no deep copies                  │  │
-│  ├─────────────────────────────────────────────────────────┤  │
-│  │ Trailer fields (48 bytes)                               │  │
-│  │  ├─ SignatureLength (8 bytes)                           │  │
-│  │  ├─ Signature (8 bytes)                                 │  │
-│  │  ├─ Checksum (8 bytes)                                  │  │
-│  │  └─ (16 more bytes for future extensions)               │  │
-│  └─────────────────────────────────────────────────────────┘  │
-│                                                                │
-│  Return value: std::variant<AnyMessage, ParseError> (32 bytes)│
-│  (fits in CPU register on x86-64, or caller stack)            │
-│                                                                │
-└────────────────────────────────────────────────────────────────┘
 
-Key property: Everything is std::string_view into the I/O buffer.
-Lifetime guarantee: I/O buffer (in SPSC ring) outlives ParseContext
-because consumer must call consume() before dropping the message.
+Every field is a `std::string_view` into the original I/O buffer — **no copies, no heap**. The SPSC ring slot outlives the `ParseContext` because the consumer must call `consume()` before releasing it.
 
-┌──────────────────────────────────────────────────────────────┐
-│ ZERO HEAP OPERATIONS on hot path:                            │
-│  1. ParseContext allocated: compiler inlines (frame only)    │
-│  2. All fields: std::string_view ctor (no alloc)             │
-│  3. AnyMessage created: placement-new in variant (no alloc)  │
-│  4. ParseContext destroyed: stack pop (no alloc)             │
-│                                                              │
-│ Each operation verified by:                                 │
-│  - heaptrack: confirms malloc/free count = 0 (hot path)     │
-│  - Google Benchmark: tracks heap_bytes_used counter         │
-│  - CI gate: fails if hot path makes heap calls              │
-└──────────────────────────────────────────────────────────────┘
-```
+> **Zero-heap hot path — verified by CI:**
+> 1. `ParseContext` allocated → compiler stack frame (0 allocs)
+> 2. All fields → `string_view` constructors (0 allocs)
+> 3. `AnyMessage` → placement-new inside `std::variant` (0 allocs)
+> 4. `ParseContext` destroyed → stack pop (0 frees)
+>
+> Confirmed by heaptrack gate, Google Benchmark `heap_bytes_used` counter, and CI failure on any hot-path `malloc`.
 
 ### SPSC Ring Buffer: Cache-Line Isolation
 
-```
-┌──────────────────────────────────────────────────────────────────┐
-│  Lock-Free SPSC Ring: Zero False-Sharing Design                  │
-├──────────────────────────────────────────────────────────────────┤
-│                                                                  │
-│  [Producer Core: io_uring thread]      [Consumer Core: Parser] │
-│                                                                  │
-│  PRODUCER CACHE LINE (64 bytes)                                 │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ producer_pos: std::atomic<size_t>                        │  │
-│  │ (updated: buf[producer_pos & mask] = new_message)        │  │
-│  │                                                          │  │
-│  │ _cache_line_padding[56]  ← rest of cache line (unused)  │  │
-│  └──────────────────────────────────────────────────────────┘  │
-│                                                  ↑                │
-│                         64 bytes apart (no overlap)              │
-│                                                  ↓                │
-│  CONSUMER CACHE LINE (64 bytes)                                 │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ consumer_pos: std::atomic<size_t>                        │  │
-│  │ (read: while (consumer_pos < producer_pos) { process() } │  │
-│  │                                                          │  │
-│  │ _cache_line_padding[56]  ← rest of cache line (unused)  │  │
-│  └──────────────────────────────────────────────────────────┘  │
-│                                                                  │
-│  Why cache-line separation?                                     │
-│  ────────────────────────────────────────────                   │
-│   · Producer writes producer_pos (dirties its cache line)      │
-│   · Consumer writes consumer_pos (dirties its cache line)      │
-│   · If on same cache line: false sharing → cache coherency     │
-│     traffic (100s of cycles wasted per operation)              │
-│   · Separated: each core's updates stay in its own L1,         │
-│     no inter-core invalidation messages                        │
-│                                                                  │
-│  Ring Buffer Data (power-of-2 capacity)                        │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ [0] ← NewOrderSingle msg + frame buffer                 │  │
-│  │ [1] ← ExecutionReport msg + frame buffer                │  │
-│  │ [2] ← LogonRequest msg + frame buffer                   │  │
-│  │ ...                                                      │  │
-│  │ [1023] ← (wraps, indexed by (pos & 1023))               │  │
-│  └──────────────────────────────────────────────────────────┘  │
-│                                                                  │
-└──────────────────────────────────────────────────────────────────┘
+```mermaid
+block-beta
+  columns 3
 
-Lock-free operations (acquire/release ordering):
-  producer_pos.store(new_pos, memory_order_release);    // visible to consumer
-  size_t pos = consumer_pos.load(memory_order_acquire); // sees producer's writes
+  space
+  prod_label["I/O Thread\n(producer)"]
+  space
+
+  space
+  P["Cache line A  64 B\nproducer_pos  atomic&lt;size_t&gt;\n+ 56 B padding"]:1
+  space
+
+  space
+  gap["← 64 bytes apart — no overlap →"]:1
+  space
+
+  space
+  C["Cache line B  64 B\nconsumer_pos  atomic&lt;size_t&gt;\n+ 56 B padding"]:1
+  space
+
+  space
+  cons_label["Parser Thread\n(consumer)"]
+  space
+
+  data["Ring slots  [0 … 1023]\nbuf[producer_pos & 1023] = message  (store release)\nbuf[consumer_pos & 1023]            (load acquire)"]:3
+```
+
+Separating the two counters onto **different cache lines** means the producer never invalidates the consumer's cache line and vice versa. False-sharing would force a cross-core coherency round-trip (~100+ cycles) on every operation.
+
+```cpp
+// Producer (I/O thread)
+producer_pos_.store(new_pos, std::memory_order_release);
+
+// Consumer (parser thread)
+size_t pos = consumer_pos_.load(std::memory_order_acquire);
 ```
 
 ---
@@ -222,59 +176,43 @@ Lock-free operations (acquire/release ordering):
 
 ![SIMD bandwidth comparison](docs/images/simd_bandwidth.png)
 
+#### Scalar — 200 iterations for a 200-byte message
+
+```cpp
+for (size_t i = 0; i < len; ++i) {
+    if (buf[i] == 0x01) fields[n++] = &buf[i];  // 1 byte/cycle
+}
+// ~200 loads, ~200 comparisons, ~200 cycles
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│  FIX Field Delimiter (SOH = 0x01) Scanner: Scalar vs. SIMD      │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│  Task: Find all 0x01 bytes in a 200-byte FIX message            │
-│        (tag=value\x01tag=value\x01...)                          │
-│                                                                 │
-│  SCALAR APPROACH (memchr loop):                                 │
-│  ────────────────────────────────                               │
-│  const char* buf = "35=D\x01108=30\x01...";  // 200 bytes       │
-│  for (size_t i = 0; i < len; ++i) {                             │
-│      if (buf[i] == 0x01) { fields[num_fields++] = &buf[i]; }    │
-│  }                                                              │
-│  ↓                                                               │
-│  · 200 iterations, 1 byte per cycle                             │
-│  · 200 memory loads, 200 comparisons                            │
-│  · ~200 cycles on out-of-order CPU                              │
-│                                                                 │
-│  AVX2 APPROACH (_mm256_cmpeq_epi8):                             │
-│  ───────────────────────────────────                            │
-│  __m256i soh = _mm256_set1_epi8(0x01);                          │
-│  for (size_t i = 0; i < len; i += 32) {                         │
-│      __m256i v = _mm256_loadu_si256((__m256i*)&buf[i]);        │
-│      __m256i cmp = _mm256_cmpeq_epi8(v, soh);     // 1 VALU    │
-│      uint32_t mask = _mm256_movemask_epi8(cmp);  // 1 GP op    │
-│      // mask now contains 32 bits; scan bits for 0x01 positions│
-│  }                                                              │
-│  ↓                                                               │
-│  · 7 iterations (32B chunks), 2 ops per iteration               │
-│  · 1 vector load, 1 compare, 1 movemask = 3 cycles (pipelined) │
-│  · ~6 cycles total (200B / 32B/iter × 3 cycles/iter, pipelined)│
-│  ↓                                                               │
-│  Speedup: 200 cycles / 6 cycles ≈ 33×                           │
-│  Measured: 714 GB/s (AVX2) vs. 14 GB/s (scalar) ≈ 50×          │
-│                                                                 │
-│  ┌───────────────────────────────────────────────────────────┐ │
-│  │ Runtime CPU Detection (init once at startup):             │ │
-│  │                                                           │ │
-│  │ static ScanSOHFn find_soh_fn = []() {                     │ │
-│  │     if (__builtin_cpu_supports("avx2"))                   │ │
-│  │         return &simd_scanner::avx2::find_soh;             │ │
-│  │     else if (__builtin_cpu_supports("sse4.2"))            │ │
-│  │         return &simd_scanner::sse42::find_soh;            │ │
-│  │     else                                                  │ │
-│  │         return &simd_scanner::scalar::find_soh;           │ │
-│  │ }();                                                       │ │
-│  │                                                           │ │
-│  │ Hot path: one indirect branch (function pointer)          │ │
-│  │ Predictor: consistently hits same target → prediction OK  │ │
-│  └───────────────────────────────────────────────────────────┘ │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
+
+#### AVX2 — 7 iterations for the same message
+
+```cpp
+__m256i soh = _mm256_set1_epi8(0x01);
+for (size_t i = 0; i < len; i += 32) {
+    __m256i v    = _mm256_loadu_si256((__m256i*)(buf + i));
+    __m256i cmp  = _mm256_cmpeq_epi8(v, soh);   // 1 VALU op — 32 bytes at once
+    uint32_t msk = _mm256_movemask_epi8(cmp);   // 1 GP op  — bitmask of hits
+    while (msk) { fields[n++] = buf + i + __builtin_ctz(msk); msk &= msk - 1; }
+}
+// 7 iterations × 3 cycles = ~6 cycles total  →  ≈33× scalar
+// Measured: 714 GB/s vs 14.8 GB/s  →  ≈50× on real message corpus
+```
+
+| Approach | Iterations | Cycles | Bandwidth |
+|---|:---:|:---:|:---:|
+| Scalar `memchr` | 200 | ~200 | 14.8 GB/s |
+| AVX2 `_mm256_cmpeq_epi8` | 7 | ~6 | **714 GB/s** |
+
+#### Runtime CPU detection (initialised once at startup)
+
+```cpp
+static ScanSOHFn find_soh_fn = []() -> ScanSOHFn {
+    if (__builtin_cpu_supports("avx2"))   return &simd_scanner::avx2::find_soh;
+    if (__builtin_cpu_supports("sse4.2")) return &simd_scanner::sse42::find_soh;
+    return &simd_scanner::scalar::find_soh;
+}();
+// Hot path: single indirect branch — predictor locks on to the same target immediately
 ```
 
 ---
@@ -632,19 +570,17 @@ The semantics are identical but the control flow is structured. The loop body ru
 
 ### Architecture Comparison
 
-```
-Metric                           Traditional (QuickFIX)   Ours (zero-alloc)
-─────────────────────────────────────────────────────────────────────────
-Message Storage                  std::unordered_map       Stack ParseContext
-Field Lookup                     O(1) avg hash            O(1) const array
-Field Storage                    std::string (deep copy)  string_view (zero-copy)
-Heap Allocations/Message         16–20 (per field + map)  0
-Checksum Computation             Scalar byte loop         AVX2 horizontal sum
-SOH Scanning                     memchr (scalar)          AVX2 _mm256_cmpeq_epi8
-Parallelism Model                std::mutex queue         Lock-free SPSC ring
-Session State                    std::map<id, state>      std::atomic<state>
-Sequence Gap Handling            Request retransmit       Circular reorder buffer
-```
+| Metric | Traditional (QuickFIX) | Ours (zero-alloc) |
+|---|---|---|
+| Message storage | `std::unordered_map` | Stack `ParseContext` |
+| Field lookup | O(1) avg hash | O(1) constexpr array |
+| Field storage | `std::string` (deep copy) | `string_view` (zero-copy) |
+| Heap allocs / msg | 16–20 | **0** |
+| Checksum computation | Scalar byte loop | AVX2 `_mm256_sad_epu8` |
+| SOH scanning | `memchr` scalar | AVX2 `_mm256_cmpeq_epi8` |
+| Parallelism model | `std::mutex` queue | Lock-free SPSC ring |
+| Session state | `std::map<id, state>` | `std::atomic<SessionState>` |
+| Sequence gap handling | Request retransmit only | Circular reorder buffer |
 
 ### Performance Breakdown
 
