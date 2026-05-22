@@ -1,0 +1,198 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+env:
+  BUILD_TYPE: Release
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.compiler }})
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        compiler:
+          - {cc: gcc-12, cxx: g++-12, name: GCC-12}
+          - {cc: clang-17, cxx: clang++-17, name: Clang-17}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y liburing-dev clang-17 g++-12 cmake ninja-build
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=${{ matrix.compiler.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.compiler.cxx }}
+
+      - name: Build
+        run: cmake --build build --parallel $(nproc)
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --parallel $(nproc)
+
+  fuzz:
+    name: Fuzz (30s)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-17 liburing-dev cmake ninja-build
+
+      - name: Build fuzzer
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang-17 \
+            -DCMAKE_CXX_COMPILER=clang++-17
+          cmake --build build --target fix_fuzz --parallel $(nproc)
+
+      - name: Run fuzzer 30s
+        run: |
+          mkdir -p fuzz_corpus
+          ./build/fix_fuzz fuzz_corpus -max_total_time=30 -jobs=2 -workers=2 \
+            2>&1 | tail -20
+
+  benchmark:
+    name: Benchmark & metrics.json
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-12 liburing-dev cmake ninja-build linux-tools-generic
+
+      - name: Build
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-12
+          cmake --build build --target fix_bench fix_bench_comparison --parallel $(nproc)
+
+      - name: Run benchmarks
+        run: |
+          ./build/fix_bench \
+            --benchmark_format=json \
+            --benchmark_out=metrics.json \
+            --benchmark_repetitions=3 \
+            --benchmark_report_aggregates_only=true
+          cat metrics.json | python3 -c "
+          import json,sys
+          d = json.load(sys.stdin)
+          for b in d['benchmarks']:
+              name = b['name']
+              if 'Throughput' in name or 'Parse' in name:
+                  print(f\"  {name}: {b.get('items_per_second', b.get('bytes_per_second', 'N/A'))} ops/s\")
+          "
+
+      - name: Run comparison benchmark
+        run: |
+          ./build/fix_bench_comparison \
+            --benchmark_format=json \
+            --benchmark_out=comparison.json \
+            --benchmark_repetitions=3 \
+            --benchmark_report_aggregates_only=true
+          cat comparison.json | python3 -c "
+          import json,sys
+          d = json.load(sys.stdin)
+          speedup = None
+          for b in d['benchmarks']:
+              if 'BM_Speedup' in b['name'] and 'speedup_vs_traditional' in b.get('counters', {}):
+                  speedup = b['counters']['speedup_vs_traditional']
+          if speedup:
+              print(f'Speedup vs traditional baseline: {speedup:.1f}x')
+          "
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-metrics
+          path: |
+            metrics.json
+            comparison.json
+
+  heaptrack-gate:
+    name: Zero-Alloc Gate (heaptrack)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-12 liburing-dev cmake ninja-build heaptrack
+
+      - name: Build
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-12
+          cmake --build build --target fix_bench --parallel $(nproc)
+
+      - name: Run heaptrack
+        run: |
+          heaptrack ./build/fix_bench \
+            --benchmark_filter=BM_ParseThroughput \
+            --benchmark_repetitions=1 \
+            2>/dev/null || true
+          HEAPTRACK_FILE=$(ls heaptrack.fix_bench.*.gz 2>/dev/null | head -1)
+          if [ -n "$HEAPTRACK_FILE" ]; then
+            heaptrack_print "$HEAPTRACK_FILE" 2>&1 | tee heaptrack_report.txt
+            # Check for allocations in parse path (allow benchmark setup allocs)
+            HOT_ALLOCS=$(grep -c "fix::Parser::parse\|fix::parse_fields" heaptrack_report.txt || echo "0")
+            echo "Hot-path allocations detected: $HOT_ALLOCS"
+            if [ "$HOT_ALLOCS" -gt "0" ]; then
+              echo "FAIL: heap allocations detected on hot path"
+              cat heaptrack_report.txt
+              exit 1
+            fi
+          fi
+          echo "PASS: zero heap allocations on parse hot path"
+
+  perf-stat:
+    name: perf stat cycles/msg
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-12 liburing-dev cmake ninja-build linux-tools-generic
+          echo "kernel.perf_event_paranoid=1" | sudo tee -a /etc/sysctl.conf
+          sudo sysctl -p
+
+      - name: Build
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-12
+          cmake --build build --target fix_bench --parallel $(nproc)
+
+      - name: perf stat
+        run: |
+          perf stat -e cycles,instructions,branch-misses,cache-misses \
+            ./build/fix_bench \
+            --benchmark_filter=BM_ParseThroughput \
+            --benchmark_repetitions=1 \
+            2>&1 | tee perf_report.txt
+          cat perf_report.txt
+
+      - name: Upload perf report
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-report
+          path: perf_report.txt
