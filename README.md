@@ -281,76 +281,80 @@ Lock-free operations (acquire/release ordering):
 
 ## Constexpr Dispatch Table: O(1) Tag → Handler
 
+FIX tags are 1–5 digit integers (`1`–`10100`). Every incoming tag must be routed to a handler. Two approaches:
+
+```mermaid
+flowchart LR
+    TAG["Parsed tag\ne.g. 35"]
+
+    subgraph SWITCH["❌ switch(tag)  —  O(lg n) / unpredictable"]
+        direction TB
+        S1["cmpl $8, %eax\nje handle_begin_string"]
+        S2["cmpl $9, %eax\nje handle_body_length"]
+        S3["cmpl $35, %eax\nje handle_msg_type"]
+        SD["… 9 996 more comparisons …"]
+        S1 --> S2 --> S3 --> SD
+    end
+
+    subgraph ARRAY["✅ kDispatchTable[tag]  —  O(1) / always predicted"]
+        direction TB
+        A1["mov  kDispatchTable@GOTPCREL, %rax"]
+        A2["mov  (%rax, %rdi, 8), %rcx   ← one load"]
+        A3["call *%rcx                    ← one indirect branch"]
+        A1 --> A2 --> A3
+    end
+
+    TAG --> SWITCH
+    TAG --> ARRAY
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│  Tag Dispatch: Array vs. Switch Chain                            │
-├──────────────────────────────────────────────────────────────────┤
-│                                                                  │
-│  FIX tags are 1–5 digit integers (1–10100):                      │
-│    tag 8 = BeginString                                           │
-│    tag 9 = BodyLength                                            │
-│    tag 35 = MsgType                                              │
-│    tag 108 = HeartBtInt                                          │
-│    ...                                                           │
-│    tag 10000 = potential custom tag                              │
-│                                                                  │
-│  SWITCH-BASED DISPATCH:                                          │
-│  ──────────────────────                                          │
-│  switch (tag) {                                                  │
-│      case 8:    return handle_begin_string(...);                │
-│      case 9:    return handle_body_length(...);                 │
-│      case 35:   return handle_msg_type(...);                    │
-│      case 108:  return handle_heartbeat_int(...);               │
-│      // ... 9996 more cases ...                                 │
-│      default:   return handle_unknown(...);                     │
-│  }                                                              │
-│  ↓                                                               │
-│  · Compiler generates jump table IF gaps < threshold             │
-│  · On typical x86, sparse switches → linear chain of cmps       │
-│  · Average case: O(lg n) comparisons before match found         │
-│  · Branch predictor: unpredictable pattern (cmpl; je; cmpl; je) │
-│                                                                  │
-│  CONSTEXPR ARRAY DISPATCH:                                       │
-│  ────────────────────────                                        │
-│  constexpr std::array<TagHandler, 10001> kDispatchTable = {     │
-│      nullptr,                    // tag 0 (invalid)              │
-│      &handle_begin_string,       // tag 1                        │
-│      ...                                                        │
-│      [8] = &handle_begin_string,                                │
-│      [9] = &handle_body_length,                                 │
-│      [35] = &handle_msg_type,                                   │
-│      [108] = &handle_heartbeat_int,                             │
-│      ...                                                        │
-│  };                                                             │
-│                                                                  │
-│  Dispatch: auto handler = kDispatchTable[tag];                  │
-│            if (handler) handler(ctx, value_view);               │
-│  ↓                                                               │
-│  · ONE array load: memory_base + tag * sizeof(ptr) [O(1)]       │
-│  · ONE branch (nullptr check), predicted correctly               │
-│  · Overhead: ~4 cycles for load + indirect branch predict       │
-│                                                                  │
-│  Comparison:                                                    │
-│  ──────────                                                     │
-│  │ Metric              │ Switch      │ Array      │             │
-│  ├─────────────────────┼─────────────┼────────────┤             │
-│  │ Cycles/dispatch     │ ~8–15       │ ~4         │             │
-│  │ Branch prediction   │ ~60% (chain)│ >95% (ptr) │             │
-│  │ Memory overhead     │ 0           │ 80KB (L2)  │             │
-│  │ Jitter (p99)        │ 15–20 cycles│ 4 cycles   │             │
-│  └─────────────────────┴─────────────┴────────────┘             │
-│                                                                  │
-│  Measured: BM_DispatchTableLookup = 0.8 ns/lookup               │
-│            = 1 load + 1 predict (4 cycles @ 5 GHz)              │
-│                                                                  │
-│  Memory cost (80KB × 8 bytes/ptr):                              │
-│  ──────────────────────────────────                             │
-│   · Fits in L2 cache (8MB typical) → always resident            │
-│   · Warm L2 hit: ~11 cycles latency                             │
-│   · vs. switch chain cache misses: >100 cycles                  │
-│                                                                  │
-└──────────────────────────────────────────────────────────────────┘
+
+#### Switch approach (what we rejected)
+
+```cpp
+switch (tag) {
+    case 8:   return handle_begin_string(ctx, val);
+    case 9:   return handle_body_length(ctx, val);
+    case 35:  return handle_msg_type(ctx, val);
+    case 108: return handle_heartbeat_int(ctx, val);
+    // … 9 996 more cases …
+    default:  return handle_unknown(ctx, val);
+}
 ```
+
+> Compiler emits a sparse jump table **only** when gaps are small enough. For FIX tags spread across 1–10 000, it falls back to a `cmpl; je` chain. Average: **O(lg n)** comparisons, branch predictor cold on every new tag pattern.
+
+#### Constexpr array approach (what we use)
+
+```cpp
+constexpr std::array<TagHandler, 10001> kDispatchTable = [] {
+    std::array<TagHandler, 10001> t{};
+    t[8]   = &handle_begin_string;
+    t[9]   = &handle_body_length;
+    t[35]  = &handle_msg_type;
+    t[108] = &handle_heartbeat_int;
+    // …
+    return t;
+}();
+
+// Hot path — two instructions:
+auto handler = kDispatchTable[tag];          // one array load
+if (handler) handler(ctx, value_view);       // one predicted branch
+```
+
+> Entire table initialised at compile time (BSS constant). Hot path is a single multiply-add address calculation and an indirect branch the predictor learns immediately.
+
+#### Head-to-head
+
+| Metric | `switch` chain | `kDispatchTable[tag]` |
+|---|:---:|:---:|
+| Cycles / dispatch | ~8–15 | **~4** |
+| Branch prediction rate | ~60% | **>95%** |
+| Jitter (p99) | 15–20 cycles | **4 cycles** |
+| Memory footprint | 0 | 80 KB (L2-resident) |
+| Complexity | O(lg n) | **O(1)** |
+
+> **Measured:** `BM_DispatchTableLookup` = **0.8 ns/lookup** = 1 load + 1 indirect branch @ 5 GHz.  
+> 80 KB fits comfortably in L2 (8 MB typical) and stays warm for the full session lifetime.
 
 ---
 
