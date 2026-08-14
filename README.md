@@ -1,6 +1,14 @@
 # fix-parser: Zero-Allocation, Ultra-Low-Latency FIX Protocol Engine
 
+[![CI](https://github.com/sfeirc/FIX-PARSER/actions/workflows/ci.yml/badge.svg)](https://github.com/sfeirc/FIX-PARSER/actions/workflows/ci.yml)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 A production-grade, zero-heap C++20 FIX 4.2/4.4 protocol parser achieving **14.5M messages/second** (68.8 ns/msg) on a single core with **p99.9 latency of 180 ns**. Every design decision is documented below.
+
+## Why this matters across industries
+
+Zero-allocation, high-throughput FIX parsing is directly relevant to any trading or exchange-connectivity role: every venue gateway, OMS, and market-data handler in finance/banking has to parse a wire protocol under exactly these constraints (no heap on the hot path, deterministic tail latency, one message decoded per network burst). But the underlying skill isn't FIX-specific — SIMD-accelerated, zero-copy parsing of a dense binary/tag-value protocol over TCP transfers directly to any tech domain moving high volumes of structured wire traffic (telecom signaling, ad-tech bid streams, any other low-latency network service), and to industrial protocol work generally: this same account's `ICS-Modbus-IDS` and `IEC104-ICS-IDS` repos apply the identical zero-copy parsing discipline to OT/SCADA protocols instead of FIX. The dispatch table, SPSC ring, and stack-only parse-context patterns here are protocol-agnostic.
 
 ## Performance at a Glance
 
@@ -184,7 +192,7 @@ size_t pos = consumer_pos_.load(std::memory_order_acquire);
 
 ![SIMD bandwidth comparison](docs/images/simd_bandwidth.png)
 
-#### Scalar — 200 iterations for a 200-byte message
+### Scalar — 200 iterations for a 200-byte message
 
 ```cpp
 for (size_t i = 0; i < len; ++i) {
@@ -193,7 +201,7 @@ for (size_t i = 0; i < len; ++i) {
 // ~200 loads, ~200 comparisons, ~200 cycles
 ```
 
-#### AVX2 — 7 iterations for the same message
+### AVX2 — 7 iterations for the same message
 
 ```cpp
 __m256i soh = _mm256_set1_epi8(0x01);
@@ -212,7 +220,7 @@ for (size_t i = 0; i < len; i += 32) {
 | Scalar `memchr` | 200 | ~200 | 14.8 GB/s |
 | AVX2 `_mm256_cmpeq_epi8` | 7 | ~6 | **714 GB/s** |
 
-#### Runtime CPU detection (initialised once at startup)
+### Runtime CPU detection (initialised once at startup)
 
 ```cpp
 static ScanSOHFn find_soh_fn = []() -> ScanSOHFn {
@@ -257,7 +265,7 @@ flowchart LR
     style ARRAY  fill:#14532d,stroke:#22c55e,color:#bbf7d0
 ```
 
-#### Switch approach (what we rejected)
+### Switch approach (what we rejected)
 
 ```cpp
 switch (tag) {
@@ -272,11 +280,11 @@ switch (tag) {
 
 > Compiler emits a sparse jump table **only** when gaps are small enough. For FIX tags spread across 1–10 000, it falls back to a `cmpl; je` chain. Average: **O(lg n)** comparisons, branch predictor cold on every new tag pattern.
 
-#### Constexpr array approach (what we use)
+### Constexpr array approach (what we use)
 
 ```cpp
-constexpr std::array<TagHandler, 10001> kDispatchTable = [] {
-    std::array<TagHandler, 10001> t{};
+constexpr std::array<TagHandler, 10000> kDispatchTable = [] {
+    std::array<TagHandler, 10000> t{};
     t[8]   = &handle_begin_string;
     t[9]   = &handle_body_length;
     t[35]  = &handle_msg_type;
@@ -292,7 +300,7 @@ if (handler) handler(ctx, value_view);       // one predicted branch
 
 > Entire table initialised at compile time (BSS constant). Hot path is a single multiply-add address calculation and an indirect branch the predictor learns immediately.
 
-#### Head-to-head
+### Head-to-head
 
 | Metric | `switch` chain | `kDispatchTable[tag]` |
 |---|:---:|:---:|
@@ -891,8 +899,8 @@ Patches welcome. Please ensure:
 
 ---
 
-**Last updated**: May 2026  
-**Compiler tested**: clang-17, GCC 15.2  
+**Last updated**: August 2026  
+**Compiler tested**: clang-17, GCC 13/15  
 **Performance measured on**: 4955 MHz 24-core CPU, Linux 6.x  
 **Benchmark harness**: Google Benchmark 1.8.3  
 **Latency histogram**: HdrHistogram_c 0.11.8  
